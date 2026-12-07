@@ -7,6 +7,10 @@
 import http from 'http';
 import debugLib from 'debug';
 import app from '../app.js';
+import pool from '../config/db.js';
+import { stopContainerJobs } from '../workers/containerWorker.js';
+import { stopScalingWorker } from '../workers/scalingWorker.js';
+import { attachTerminalServer } from '../services/terminal.js';
 
 const debug = debugLib('auth-backend:server');
 
@@ -22,6 +26,7 @@ app.set('port', port);
  */
 
 const server = http.createServer(app);
+attachTerminalServer(server);
 
 /**
  * Listen on provided port, on all network interfaces.
@@ -84,3 +89,18 @@ function onListening(): void {
   const bind = typeof addr === 'string' ? `pipe ${addr}` : `port ${addr?.port}`;
   debug(`Listening on ${bind}`);
 }
+
+let shuttingDown = false;
+async function shutdown(signal: string): Promise<void> {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  console.log(`${signal} received, shutting down`);
+
+  server.close();
+  await Promise.all([stopContainerJobs(), stopScalingWorker()]);
+  await pool.end();
+  process.exit(0);
+}
+
+process.once('SIGTERM', () => void shutdown('SIGTERM')); // docker stop
+process.once('SIGINT', () => void shutdown('SIGINT'));

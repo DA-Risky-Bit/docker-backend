@@ -1,0 +1,159 @@
+import type { IncomingMessage, Server } from "node:http";
+import type { Duplex } from "node:stream";
+import { randomBytes } from "node:crypto";
+import { WebSocketServer, WebSocket, type RawData } from "ws";
+import { Client, type ClientChannel } from "ssh2";
+import pool from "../config/db.js";
+
+export const TERMINAL_PATH = "/api/docker/me/terminal";
+
+const TICKET_TTL_MS = 30_000;            // ticket must be used within 30s
+const MAX_SESSIONS_PER_USER = 3;
+const IDLE_TIMEOUT_MS = 30 * 60_000;     // no keystrokes for 30 min -> disconnect
+
+/* ------------------------------------------------------------------------------------------ */
+/* One-time tickets                                                                           */
+/* The browser gets a ticket from an authenticated HTTP route (your identity middleware runs  */
+/* there), then opens the WebSocket with ?ticket=... . The upgrade request never needs to     */
+/* understand cookies or sessions itself.                                                     */
+/* ------------------------------------------------------------------------------------------ */
+const tickets = new Map<string, { userId: number; expires: number }>();
+
+export function issueTerminalTicket(userId: number): string {
+  const now = Date.now();
+  for (const [t, v] of tickets) if (v.expires < now) tickets.delete(t);
+
+  const ticket = randomBytes(24).toString("base64url");
+  tickets.set(ticket, { userId, expires: now + TICKET_TTL_MS });
+  return ticket;
+}
+
+function redeemTicket(ticket: string | null): number | null {
+  if (!ticket) return null;
+  const entry = tickets.get(ticket);
+  tickets.delete(ticket); // one-time use
+  if (!entry || entry.expires < Date.now()) return null;
+  return entry.userId;
+}
+
+/* ------------------------------------------------------------------------------------------ */
+/* WebSocket <-> SSH                                                                          */
+/* Browser -> server: JSON {type:"input", data} | {type:"resize", cols, rows}                 */
+/* Server -> browser: binary frames with raw terminal output (xterm decodes UTF-8 itself)     */
+/* ------------------------------------------------------------------------------------------ */
+const sessions = new Map<number, number>();
+
+function reject(socket: Duplex, code: number, text: string): void {
+  socket.write(`HTTP/1.1 ${code} ${text}\r\nConnection: close\r\n\r\n`);
+  socket.destroy();
+}
+
+const clamp = (v: unknown, min: number, max: number, dflt: number) =>
+  typeof v === "number" && Number.isFinite(v) ? Math.min(max, Math.max(min, Math.floor(v))) : dflt;
+
+/** Call once with the HTTP server (bin/www). */
+export function attachTerminalServer(server: Server): void {
+  const wss = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 });
+
+  server.on("upgrade", (req: IncomingMessage, socket: Duplex, head: Buffer) => {
+    const url = new URL(req.url ?? "/", "http://localhost");
+    if (url.pathname !== TERMINAL_PATH) return reject(socket, 404, "Not Found");
+
+    const userId = redeemTicket(url.searchParams.get("ticket"));
+    if (userId == null) return reject(socket, 401, "Unauthorized");
+    if ((sessions.get(userId) ?? 0) >= MAX_SESSIONS_PER_USER) return reject(socket, 429, "Too Many Requests");
+
+    wss.handleUpgrade(req, socket, head, (ws) => void openSession(ws, userId));
+  });
+}
+
+async function openSession(ws: WebSocket, userId: number): Promise<void> {
+  sessions.set(userId, (sessions.get(userId) ?? 0) + 1);
+
+  const ssh = new Client();
+  let stream: ClientChannel | null = null;
+  let size = { cols: 80, rows: 24 };
+  const pending: string[] = [];
+  let idle: NodeJS.Timeout | undefined;
+  let closed = false;
+
+  const close = (reason?: string) => {
+    if (closed) return;
+    closed = true;
+    clearTimeout(idle);
+
+    const left = (sessions.get(userId) ?? 1) - 1;
+    if (left > 0) sessions.set(userId, left);
+    else sessions.delete(userId);
+
+    if (reason && ws.readyState === WebSocket.OPEN) ws.send(Buffer.from(`\r\n[${reason}]\r\n`));
+    ws.close();
+    ssh.end();
+  };
+
+  const touch = () => {
+    clearTimeout(idle);
+    idle = setTimeout(() => close("disconnected after 30 minutes of inactivity"), IDLE_TIMEOUT_MS);
+  };
+  touch();
+
+  ws.on("message", (raw: RawData) => {
+    touch();
+    let msg: { type?: string; data?: unknown; cols?: unknown; rows?: unknown };
+    try {
+      msg = JSON.parse(raw.toString());
+    } catch {
+      return;
+    }
+    if (msg.type === "input" && typeof msg.data === "string") {
+      if (stream) stream.write(msg.data);
+      else pending.push(msg.data);
+    } else if (msg.type === "resize") {
+      size = { cols: clamp(msg.cols, 10, 500, 80), rows: clamp(msg.rows, 5, 200, 24) };
+      stream?.setWindow(size.rows, size.cols, 0, 0);
+    }
+  });
+  ws.on("close", () => close());
+  ws.on("error", () => close());
+
+  let creds: { client_user: string; client_pw: string } | undefined;
+  try {
+    const { rows } = await pool.query<{ client_user: string; client_pw: string }>(
+      `SELECT client_user, client_pw FROM public.challenge_instances WHERE user_id = $1`,
+      [userId],
+    );
+    creds = rows[0];
+  } catch (err) {
+    console.error("[terminal] credential lookup failed:", err);
+    return close("internal error");
+  }
+  if (!creds) return close("your environment does not exist yet, start it first");
+  if (closed) return;
+
+  ssh.on("ready", () => {
+    ssh.shell({ term: "xterm-256color", cols: size.cols, rows: size.rows }, (err, s) => {
+      if (err) return close("could not open a shell");
+      stream = s;
+      for (const d of pending.splice(0)) s.write(d);
+
+      const forward = (d: Buffer) => {
+        if (ws.readyState === WebSocket.OPEN) ws.send(d);
+      };
+      s.on("data", forward);
+      s.stderr.on("data", forward);
+      s.on("close", () => close("session ended"));
+    });
+  });
+  ssh.on("error", (err) => close(`could not connect to your environment (${err.message})`));
+  ssh.on("close", () => close());
+
+  ssh.connect({
+    host: `ch-client-${userId}`, // unique name: this container sits in every player network
+    port: 22,
+    username: creds.client_user,
+    password: creds.client_pw,
+    readyTimeout: 10_000,
+    keepaliveInterval: 15_000,
+    hostVerifier: () => true, // private per-player network; host keys are regenerated per container
+  });
+}

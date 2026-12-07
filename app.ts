@@ -3,9 +3,14 @@ import express, { Request, Response, NextFunction } from 'express';
 import cookieParser from 'cookie-parser';
 import logger from 'morgan';
 import router from './routes/docker.js'
+import instanceRouter from './routes/instance.js';
+
 import { identity, requireAdmin } from './middleware/identity.js';
 
+import { startContainerJobs } from "./workers/containerWorker.js";
 import { startScalingWorker } from './workers/scalingWorker.js';
+
+import { attachToAllChallengeNetworks } from './services/container.js';
 
 const app = express();
 
@@ -14,11 +19,12 @@ app.use(express.json());
 app.use(express.urlencoded({ extended: false }));
 app.use(cookieParser());
 
-app.get('/api/health', function (req: Request, res: Response, _next: NextFunction) {
-  res.status(200)
+app.get('/api/health', (_req: Request, res: Response) => {
+  res.sendStatus(200);
 });
 
-app.use('/api/docker', router, identity, requireAdmin);
+app.use('/api/docker/me', identity, instanceRouter);
+app.use('/api/docker', identity, requireAdmin, router);
 
 // catch 404 and forward to error handler
 app.use((req: Request, res: Response, next: NextFunction) => {
@@ -38,6 +44,8 @@ app.use((err: HttpError, req: Request, res: Response, _next: NextFunction) => {
 });
 
 // Background Worker
-startScalingWorker()
+startScalingWorker();
+await attachToAllChallengeNetworks();
+await startContainerJobs();
 
 export default app;
