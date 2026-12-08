@@ -63,7 +63,13 @@ export function attachTerminalServer(server: Server): void {
     if (userId == null) return reject(socket, 401, "Unauthorized");
     if ((sessions.get(userId) ?? 0) >= MAX_SESSIONS_PER_USER) return reject(socket, 429, "Too Many Requests");
 
-    wss.handleUpgrade(req, socket, head, (ws) => void openSession(ws, userId));
+    console.log(`[terminal] upgrade for user ${userId}`);
+    wss.handleUpgrade(req, socket, head, (ws) => {
+      openSession(ws, userId).catch((err) => {
+        console.error("[terminal] session failed:", err);
+        ws.close();
+      });
+    });
   });
 }
 
@@ -78,18 +84,19 @@ async function openSession(ws: WebSocket, userId: number): Promise<void> {
   let closed = false;
 
   const close = (reason?: string) => {
-    if (closed) return;
-    closed = true;
-    clearTimeout(idle);
+      if (closed) return;
+      closed = true;
+      console.log(`[terminal] user ${userId} closed: ${reason ?? "no reason"}`);
+      clearTimeout(idle);
 
-    const left = (sessions.get(userId) ?? 1) - 1;
-    if (left > 0) sessions.set(userId, left);
-    else sessions.delete(userId);
+      const left = (sessions.get(userId) ?? 1) - 1;
+      if (left > 0) sessions.set(userId, left);
+      else sessions.delete(userId);
 
-    if (reason && ws.readyState === WebSocket.OPEN) ws.send(Buffer.from(`\r\n[${reason}]\r\n`));
-    ws.close();
-    ssh.end();
-  };
+      if (reason && ws.readyState === WebSocket.OPEN) ws.send(Buffer.from(`\r\n[${reason}]\r\n`));
+      ws.close();
+      ssh.end();
+    };
 
   const touch = () => {
     clearTimeout(idle);
@@ -113,8 +120,8 @@ async function openSession(ws: WebSocket, userId: number): Promise<void> {
       stream?.setWindow(size.rows, size.cols, 0, 0);
     }
   });
-  ws.on("close", () => close());
-  ws.on("error", () => close());
+  ws.on("close", (code, why) => close(`websocket closed (code ${code}${why.length ? `, ${why}` : ""})`));
+  ws.on("error", (err) => close(`websocket error (${err.message})`));
 
   let creds: { client_user: string; client_pw: string } | undefined;
   try {
