@@ -4,12 +4,16 @@ import { randomBytes } from "node:crypto";
 import { WebSocketServer, WebSocket, type RawData } from "ws";
 import { Client, type ClientChannel } from "ssh2";
 import pool from "../config/db.js";
+import { touchContainer, keepAlive } from "./containerActivity.js";
 
 export const TERMINAL_PATH = "/api/docker/me/terminal";
 
 const TICKET_TTL_MS = 30_000;            // ticket must be used within 30s
 const MAX_SESSIONS_PER_USER = 3;
 const IDLE_TIMEOUT_MS = 30 * 60_000;     // no keystrokes for 30 min -> disconnect
+const CONNECT_ATTEMPTS = 15;             // containers that were just started need a moment for sshd
+const CONNECT_RETRY_MS = 1_000;
+const RETRYABLE = new Set(["ECONNREFUSED", "EHOSTUNREACH", "ENOTFOUND", "EAI_AGAIN", "ECONNRESET"]);
 
 /* ------------------------------------------------------------------------------------------ */
 /* One-time tickets                                                                           */
@@ -76,27 +80,31 @@ export function attachTerminalServer(server: Server): void {
 async function openSession(ws: WebSocket, userId: number): Promise<void> {
   sessions.set(userId, (sessions.get(userId) ?? 0) + 1);
 
-  const ssh = new Client();
+  let ssh: Client | null = null;
   let stream: ClientChannel | null = null;
   let size = { cols: 80, rows: 24 };
   const pending: string[] = [];
   let idle: NodeJS.Timeout | undefined;
+  let retry: NodeJS.Timeout | undefined;
+  let release: (() => void) | undefined;
   let closed = false;
 
   const close = (reason?: string) => {
-      if (closed) return;
-      closed = true;
-      console.log(`[terminal] user ${userId} closed: ${reason ?? "no reason"}`);
-      clearTimeout(idle);
+    if (closed) return;
+    closed = true;
+    console.log(`[terminal] user ${userId} closed: ${reason ?? "no reason"}`);
+    clearTimeout(idle);
+    clearTimeout(retry);
+    release?.(); // stop counting this session as activity; the idle-stop clock starts now
 
-      const left = (sessions.get(userId) ?? 1) - 1;
-      if (left > 0) sessions.set(userId, left);
-      else sessions.delete(userId);
+    const left = (sessions.get(userId) ?? 1) - 1;
+    if (left > 0) sessions.set(userId, left);
+    else sessions.delete(userId);
 
-      if (reason && ws.readyState === WebSocket.OPEN) ws.send(Buffer.from(`\r\n[${reason}]\r\n`));
-      ws.close();
-      ssh.end();
-    };
+    if (reason && ws.readyState === WebSocket.OPEN) ws.send(Buffer.from(`\r\n[${reason}]\r\n`));
+    ws.close();
+    ssh?.end();
+  };
 
   const touch = () => {
     clearTimeout(idle);
@@ -137,30 +145,67 @@ async function openSession(ws: WebSocket, userId: number): Promise<void> {
   if (!creds) return close("your environment does not exist yet, start it first");
   if (closed) return;
 
-  ssh.on("ready", () => {
-    ssh.shell({ term: "xterm-256color", cols: size.cols, rows: size.rows }, (err, s) => {
-      if (err) return close("could not open a shell");
-      stream = s;
-      for (const d of pending.splice(0)) s.write(d);
+  // Mark the environment as used and start it if it was stopped for inactivity.
+  // An open terminal keeps it running (keepAlive), until this session closes.
+  try {
+    await touchContainer(userId);
+  } catch (err) {
+    console.error(`[terminal] could not wake environment of user ${userId}:`, err);
+    return close("could not start your environment, try starting it again");
+  }
+  if (closed) return;
+  release = keepAlive(userId);
 
-      const forward = (d: Buffer) => {
-        if (ws.readyState === WebSocket.OPEN) ws.send(d);
-      };
-      s.on("data", forward);
-      s.stderr.on("data", forward);
-      s.on("close", () => close("session ended"));
+  const connect = (attempt: number): void => {
+    if (closed) return;
+    const c = new Client();
+    ssh = c;
+    let ready = false;
+    let retrying = false;
+
+    c.on("ready", () => {
+      ready = true;
+      c.shell({ term: "xterm-256color", cols: size.cols, rows: size.rows }, (err, s) => {
+        if (err) return close("could not open a shell");
+        stream = s;
+        for (const d of pending.splice(0)) s.write(d);
+
+        const forward = (d: Buffer) => {
+          if (ws.readyState === WebSocket.OPEN) ws.send(d);
+        };
+        s.on("data", forward);
+        s.stderr.on("data", forward);
+        s.on("close", () => close("session ended"));
+      });
     });
-  });
-  ssh.on("error", (err) => close(`could not connect to your environment (${err.message})`));
-  ssh.on("close", () => close());
 
-  ssh.connect({
-    host: `ch-client-${userId}`, // unique name: this container sits in every player network
-    port: 22,
-    username: creds.client_user,
-    password: creds.client_pw,
-    readyTimeout: 10_000,
-    keepaliveInterval: 15_000,
-    hostVerifier: () => true, // private per-player network; host keys are regenerated per container
-  });
+    c.on("error", (err: Error & { code?: string }) => {
+      // A container that was just started: DNS name or sshd may not be up yet.
+      if (!ready && !closed && attempt < CONNECT_ATTEMPTS && err.code && RETRYABLE.has(err.code)) {
+        retrying = true;
+        if (attempt === 1 && ws.readyState === WebSocket.OPEN) {
+          ws.send(Buffer.from("[starting your environment...]\r\n"));
+        }
+        retry = setTimeout(() => connect(attempt + 1), CONNECT_RETRY_MS);
+        return;
+      }
+      close(`could not connect to your environment (${err.message})`);
+    });
+
+    c.on("close", () => {
+      if (!retrying) close();
+    });
+
+    c.connect({
+      host: `ch-client-${userId}`, // unique name: this container sits in every player network
+      port: 22,
+      username: creds!.client_user,
+      password: creds!.client_pw,
+      readyTimeout: 10_000,
+      keepaliveInterval: 15_000,
+      hostVerifier: () => true, // private per-player network; host keys are regenerated per container
+    });
+  };
+
+  connect(1);
 }

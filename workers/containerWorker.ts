@@ -1,15 +1,20 @@
 import type { PoolClient } from "pg";
 import pool from "../config/db.js";
-import { createContainerForUser, removeContainerForUser } from "../services/container.js";
+import {
+  createContainerForUser,
+  removeContainerForUser,
+  stopContainerForUser,
+} from "../services/container.js";
 
 const CHANNEL = "container_jobs";
 const BATCH = 5;
 const MAX_ATTEMPTS = 8;
 const LEASE = "5 minutes";
+const IDLE_AFTER = "5 minutes"; // stop a user's containers after this long without use
 const SWEEP_MS = 30_000;
 const RECONNECT_MS = 5_000;
 
-type Job = { id: string; user_id: number; action: "create" | "delete"; attempts: number };
+type Job = { id: string; user_id: number; action: "create" | "delete" | "stop"; attempts: number };
 
 let listener: PoolClient | null = null;
 let sweepTimer: NodeJS.Timeout | null = null;
@@ -39,10 +44,63 @@ async function claim(): Promise<Job[]> {
   return rows;
 }
 
+/**
+ * Queue a 'stop' job for every running instance that has been idle for IDLE_AFTER.
+ * Flipping running -> stopping in the same statement means each idle instance is queued
+ * exactly once, even with several backend replicas sweeping at the same time.
+ */
+async function enqueueIdleStops(): Promise<number> {
+  const { rowCount } = await pool.query(
+    `WITH idle AS (
+       UPDATE public.challenge_instances
+          SET state = 'stopping'
+        WHERE state = 'running'
+          AND last_used_at < now() - $1::interval
+       RETURNING user_id
+     )
+     INSERT INTO public.container_jobs (user_id, action, status, run_after)
+     SELECT user_id, 'stop', 'pending', now() FROM idle`,
+    [IDLE_AFTER],
+  );
+  return rowCount ?? 0;
+}
+
+/** Stops the containers unless the user came back after the stop was queued. */
+async function stopIfStillIdle(userId: number): Promise<void> {
+  const { rowCount } = await pool.query(
+    `SELECT 1 FROM public.challenge_instances WHERE user_id = $1 AND state = 'stopping'`,
+    [userId],
+  );
+  if (!rowCount) return; // touched again (now 'running') or removed
+
+  await stopContainerForUser(userId);
+
+  const done = await pool.query(
+    `UPDATE public.challenge_instances SET state = 'stopped'
+      WHERE user_id = $1 AND state = 'stopping'`,
+    [userId],
+  );
+  // The user came back while we were stopping: bring the containers back up.
+  if (!done.rowCount) await createContainerForUser(userId);
+}
+
 async function handle(job: Job): Promise<void> {
   try {
-    if (job.action === "create") await createContainerForUser(job.user_id);
-    else await removeContainerForUser(job.user_id);
+    if (job.action === "create") {
+      await createContainerForUser(job.user_id);
+      await pool.query(
+        `UPDATE public.challenge_instances SET state = 'running', last_used_at = now() WHERE user_id = $1`,
+        [job.user_id],
+      );
+    } else if (job.action === "stop") {
+      await stopIfStillIdle(job.user_id);
+    } else {
+      await removeContainerForUser(job.user_id);
+      await pool.query(
+        `UPDATE public.challenge_instances SET state = 'removed' WHERE user_id = $1`,
+        [job.user_id],
+      );
+    }
 
     await pool.query(
       `UPDATE public.container_jobs
@@ -92,6 +150,18 @@ function drain(): void {
       running = null;
     }
   })();
+}
+
+/** Periodic pass: queue stops for idle instances, then process whatever is due. */
+async function sweep(): Promise<void> {
+  if (stopping) return;
+  try {
+    const n = await enqueueIdleStops();
+    if (n) console.log(`[container-jobs] stopping ${n} idle instance(s)`);
+  } catch (err) {
+    console.error("[container-jobs] idle sweep failed:", err instanceof Error ? err.message : err);
+  }
+  drain();
 }
 
 function scheduleReconnect(err: unknown): void {
@@ -146,7 +216,7 @@ async function listen(): Promise<void> {
 export async function startContainerJobs(): Promise<void> {
   stopping = false;
   await listen();
-  sweepTimer = setInterval(drain, SWEEP_MS);
+  sweepTimer = setInterval(() => void sweep(), SWEEP_MS);
 }
 
 /** Stops listening and waits for the job currently being handled to finish. */

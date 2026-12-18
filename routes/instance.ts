@@ -3,6 +3,7 @@ import createError from "http-errors";
 import Docker from "dockerode";
 import pool from "../config/db.js";
 import { issueTerminalTicket } from "../services/terminal.js";
+import { touchContainer } from "../services/containerActivity.js";
 
 /**
  * Routes for the logged-in player's own environment.
@@ -30,7 +31,10 @@ async function containerState(name: string): Promise<string> {
 type Status = "none" | "starting" | "running" | "stopped" | "failed";
 
 async function instanceStatus(userId: number) {
-  const { rows } = await pool.query<{ status: string; last_error: string | null }>(
+  const { rows } = await pool.query<{
+    status: string;
+    last_error: string | null;
+  }>(
     `SELECT status, last_error
        FROM public.container_jobs
       WHERE user_id = $1 AND action = 'create'
@@ -46,7 +50,8 @@ async function instanceStatus(userId: number) {
   ]);
 
   let status: Status;
-  if (job && (job.status === "pending" || job.status === "processing")) status = "starting";
+  if (job && (job.status === "pending" || job.status === "processing"))
+    status = "starting";
   else if (client === "running" && server === "running") status = "running";
   else if (job?.status === "failed") status = "failed";
   else if (client === "missing" && server === "missing") status = "none";
@@ -56,42 +61,55 @@ async function instanceStatus(userId: number) {
 }
 
 /** GET /api/docker/me/instance -> { status } */
-router.get("/instance", async (req: Request, res: Response, next: NextFunction) => {
-  try {
-    res.json(await instanceStatus(userIdOf(req)));
-  } catch (err) {
-    next(err);
-  }
-});
+router.get(
+  "/instance",
+  async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      res.json(await instanceStatus(userIdOf(req)));
+    } catch (err) {
+      next(err);
+    }
+  },
+);
 
 /**
  * POST /api/docker/me/instance/start
  * Queues a 'create' job. The worker creates whatever is missing and starts stopped
  * containers, so this also works as "restart" and as "retry after a failure".
  */
-router.post("/instance/start", async (req: Request, res: Response, next: NextFunction) => {
-  try {
-    const userId = userIdOf(req);
-    await pool.query(
-      `INSERT INTO public.container_jobs (user_id, action)
+router.post(
+  "/instance/start",
+  async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const userId = userIdOf(req);
+      await pool.query(
+        `INSERT INTO public.container_jobs (user_id, action)
        VALUES ($1, 'create')
        ON CONFLICT DO NOTHING`,
-      [userId],
-    );
-    await pool.query(`SELECT pg_notify('container_jobs', $1)`, [`create:${userId}`]);
-    res.status(202).json(await instanceStatus(userId));
-  } catch (err) {
-    next(err);
-  }
-});
+        [userId],
+      );
+      await pool.query(`SELECT pg_notify('container_jobs', $1)`, [
+        `create:${userId}`,
+      ]);
+      res.status(202).json(await instanceStatus(userId));
+    } catch (err) {
+      next(err);
+    }
+  },
+);
 
 /** POST /api/docker/me/terminal/ticket -> { ticket }, valid once for 30s */
-router.post("/terminal/ticket", (req: Request, res: Response, next: NextFunction) => {
-  try {
-    res.json({ ticket: issueTerminalTicket(userIdOf(req)) });
-  } catch (err) {
-    next(err);
-  }
-});
+router.post(
+  "/terminal/ticket",
+  async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const userId = userIdOf(req);
+      await touchContainer(userId); // marks the instance used; starts it if it was idle-stopped
+      res.json({ ticket: issueTerminalTicket(userId) });
+    } catch (err) {
+      next(err);
+    }
+  },
+);
 
 export default router;

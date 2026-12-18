@@ -208,3 +208,16 @@ export async function removeContainerForUser(userId: number): Promise<void> {
   }
   // challenge_instances is removed by ON DELETE CASCADE when the user row is purged
 }
+
+/** Stops both containers but keeps them, the network and the creds. Idempotent. */
+export async function stopContainerForUser(userId: number): Promise<void> {
+  const n = names(userId);
+  for (const name of [n.client, n.server]) {
+    try {
+      await docker.getContainer(name).stop({ t: 5 }); // SIGTERM, then SIGKILL after 5s
+    } catch (err) {
+      // 304 = already stopped, 404 = gone
+      if (status(err) !== 304 && status(err) !== 404) throw err;
+    }
+  }
+}
