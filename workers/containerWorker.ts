@@ -58,8 +58,9 @@ async function enqueueIdleStops(): Promise<number> {
           AND last_used_at < now() - $1::interval
        RETURNING user_id
      )
-     INSERT INTO public.container_jobs (user_id, action, status, run_after)
-     SELECT user_id, 'stop', 'pending', now() FROM idle`,
+     INSERT INTO public.container_jobs (user_id, action)
+     SELECT user_id, 'stop' FROM idle
+     ON CONFLICT DO NOTHING -- ux_container_jobs_open: an open stop job already covers it`,
     [IDLE_AFTER],
   );
   return rowCount ?? 0;
