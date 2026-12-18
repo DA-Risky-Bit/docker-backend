@@ -111,10 +111,11 @@ function common(network: string, alias: string): Partial<Docker.ContainerCreateO
     Hostname: alias,
     HostConfig: {
       RestartPolicy: { Name: "unless-stopped" },
-      Memory: 256 * 1024 * 1024,
-      MemorySwap: 256 * 1024 * 1024,
-      NanoCpus: 0.5e9,
-      PidsLimit: 200,
+      Memory: 256 * 1024 * 1024,                  // RAM  256 MB
+      MemorySwap: 256 * 1024 * 1024,              // SWAP 256 MB
+      NanoCpus: 0.5e9,                            // CPU  0.5 Cores
+      ShmSize: 64 * 1024 * 1024,                  // SHM  64 MB
+      PidsLimit: 200,                             // PIDS 200
       CapDrop: ["NET_RAW", "MKNOD"],
       LogConfig: { Type: "json-file", Config: { "max-size": "10m", "max-file": "2" } },
       Binds: [`${ADMIN_KEYS}:/etc/ssh/admin_authorized_keys:ro`],
