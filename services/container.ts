@@ -133,6 +133,7 @@ export async function createContainerForUser(userId: number): Promise<void> {
   const n = names(userId);
   const creds = await getOrCreateCreds(userId);
   const labels = {
+    "com.docker.compose.project": String("riskybit"),
     "com.risky-bit.group":        String("user"),
     "com.risky-bit.display-name": String("user" + userId),
     "com.risky-bit.user":         String(userId)
