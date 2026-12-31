@@ -13,13 +13,7 @@ const MAX_SESSIONS_PER_USER = 3;
 const IDLE_TIMEOUT_MS = 30 * 60_000; // no keystrokes for 30 min -> disconnect
 const CONNECT_ATTEMPTS = 15; // containers that were just started need a moment for sshd
 const CONNECT_RETRY_MS = 1_000;
-const RETRYABLE = new Set([
-  "ECONNREFUSED",
-  "EHOSTUNREACH",
-  "ENOTFOUND",
-  "EAI_AGAIN",
-  "ECONNRESET",
-]);
+const RETRYABLE = new Set(["ECONNREFUSED", "EHOSTUNREACH", "ENOTFOUND", "EAI_AGAIN", "ECONNRESET"]);
 
 /* ------------------------------------------------------------------------------------------ */
 /* One-time tickets                                                                           */
@@ -59,9 +53,7 @@ function reject(socket: Duplex, code: number, text: string): void {
 }
 
 const clamp = (v: unknown, min: number, max: number, dflt: number) =>
-  typeof v === "number" && Number.isFinite(v)
-    ? Math.min(max, Math.max(min, Math.floor(v)))
-    : dflt;
+  typeof v === "number" && Number.isFinite(v) ? Math.min(max, Math.max(min, Math.floor(v))) : dflt;
 
 /** Call once with the HTTP server (bin/www). */
 export function attachTerminalServer(server: Server): void {
@@ -89,14 +81,15 @@ export function attachTerminalServer(server: Server): void {
   });
 }
 
-async function hasFinishedClient(userId: number): Promise<boolean> {
-  const { rows } = await pool.query(
-    `SELECT 1 FROM public.challenge_solves
-      WHERE user_id = $1 AND challenge IN ('client', 'server')
-      LIMIT 1`,
+async function getSolvedPhases(userId: number): Promise<number> {
+  const { rows } = await pool.query<{ solved_phases: number }>(
+    `SELECT solved_phases
+     FROM public.user_scores
+     WHERE user_id = $1`,
     [userId],
   );
-  return rows.length > 0;
+
+  return rows[0]?.solved_phases ?? 0;
 }
 
 async function openSession(ws: WebSocket, userId: number, device: string): Promise<void> {
@@ -123,18 +116,14 @@ async function openSession(ws: WebSocket, userId: number, device: string): Promi
     if (left > 0) sessions.set(userId, left);
     else sessions.delete(userId);
 
-    if (reason && ws.readyState === WebSocket.OPEN)
-      ws.send(Buffer.from(`\r\n[${reason}]\r\n`));
+    if (reason && ws.readyState === WebSocket.OPEN) ws.send(Buffer.from(`\r\n[${reason}]\r\n`));
     ws.close();
     ssh?.end();
   };
 
   const touch = () => {
     clearTimeout(idle);
-    idle = setTimeout(
-      () => close("disconnected after 30 minutes of inactivity"),
-      IDLE_TIMEOUT_MS,
-    );
+    idle = setTimeout(() => close("disconnected after 30 minutes of inactivity"), IDLE_TIMEOUT_MS);
   };
   touch();
 
@@ -187,8 +176,7 @@ async function openSession(ws: WebSocket, userId: number, device: string): Promi
     console.error("[terminal] credential lookup failed:", err);
     return close("internal error");
   }
-  if (!creds)
-    return close("your environment does not exist yet, start it first");
+  if (!creds) return close("your environment does not exist yet, start it first");
   if (closed) return;
 
   // Mark the environment as used and start it if it was stopped for inactivity.
@@ -196,28 +184,25 @@ async function openSession(ws: WebSocket, userId: number, device: string): Promi
   try {
     await touchContainer(userId);
   } catch (err) {
-    console.error(
-      `[terminal] could not wake environment of user ${userId}:`,
-      err,
-    );
+    console.error(`[terminal] could not wake environment of user ${userId}:`, err);
     return close("could not start your environment, try starting it again");
   }
   if (closed) return;
   release = keepAlive(userId);
 
-  let toServer: boolean;
+  let toServer: number;
   try {
-    toServer = await hasFinishedClient(userId);
+    toServer = await getSolvedPhases(userId);
   } catch (err) {
     console.error("[terminal] solve lookup failed:", err);
     return close("internal error");
   }
   if (closed) return;
 
-  const useServer = device === "client" ? false : toServer;
-
-  if (device === "server" && !toServer)
+  if (toServer == 0) return close("finish the chat challenge first to unlock the client");
+  if (toServer == 1 && device === "server")
     return close("finish the client challenge first to unlock the server");
+  const useServer = device === "client" ? false : toServer == 2;
 
   const target = useServer
     ? { host: `ch-server-${userId}`, username: creds.server_user, password: creds.server_pw }
@@ -232,32 +217,23 @@ async function openSession(ws: WebSocket, userId: number, device: string): Promi
 
     c.on("ready", () => {
       ready = true;
-      c.shell(
-        { term: "xterm-256color", cols: size.cols, rows: size.rows },
-        (err, s) => {
-          if (err) return close("could not open a shell");
-          stream = s;
-          for (const d of pending.splice(0)) s.write(d);
+      c.shell({ term: "xterm-256color", cols: size.cols, rows: size.rows }, (err, s) => {
+        if (err) return close("could not open a shell");
+        stream = s;
+        for (const d of pending.splice(0)) s.write(d);
 
-          const forward = (d: Buffer) => {
-            if (ws.readyState === WebSocket.OPEN) ws.send(d);
-          };
-          s.on("data", forward);
-          s.stderr.on("data", forward);
-          s.on("close", () => close("session ended"));
-        },
-      );
+        const forward = (d: Buffer) => {
+          if (ws.readyState === WebSocket.OPEN) ws.send(d);
+        };
+        s.on("data", forward);
+        s.stderr.on("data", forward);
+        s.on("close", () => close("session ended"));
+      });
     });
 
     c.on("error", (err: Error & { code?: string }) => {
       // A container that was just started: DNS name or sshd may not be up yet.
-      if (
-        !ready &&
-        !closed &&
-        attempt < CONNECT_ATTEMPTS &&
-        err.code &&
-        RETRYABLE.has(err.code)
-      ) {
+      if (!ready && !closed && attempt < CONNECT_ATTEMPTS && err.code && RETRYABLE.has(err.code)) {
         retrying = true;
         if (attempt === 1 && ws.readyState === WebSocket.OPEN) {
           ws.send(Buffer.from("[starting your environment...]\r\n"));
